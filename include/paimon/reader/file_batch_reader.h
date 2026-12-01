@@ -17,11 +17,13 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "paimon/predicate/predicate.h"
 #include "paimon/reader/batch_reader.h"
+#include "paimon/utils/range.h"
 #include "paimon/utils/roaring_bitmap32.h"
 namespace paimon {
 /// The batch reader for a single file supports returning the line number of the last batch read for
@@ -60,6 +62,20 @@ class PAIMON_EXPORT FileBatchReader : public BatchReader {
 
     /// Get whether or not support read precisely while bitmap pushed down.
     virtual bool SupportPreciseBitmapSelection() const = 0;
+};
+
+/// Optional statistics filtering interface for an open file reader.
+class PAIMON_EXPORT RowGroupFilter {
+ public:
+    virtual ~RowGroupFilter();
+
+    /// Uses metadata to find sorted, disjoint, inclusive file-local candidate ranges without
+    /// configuring the reader or reading column data. The predicate uses physical column names.
+    /// The expected row count comes from the file manifest. An empty vector means no rows can
+    /// match, and nullopt means no narrower selection is available. The caller must still
+    /// evaluate the predicate on candidate rows.
+    virtual Result<std::optional<std::vector<Range>>> GetRowGroupCandidateRanges(
+        int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const = 0;
 };
 
 }  // namespace paimon

@@ -27,9 +27,12 @@
 #include "paimon/core/global_index/indexed_split_impl.h"
 #include "paimon/core/table/source/data_split_impl.h"
 #include "paimon/defs.h"
+#include "paimon/format/parquet/parquet_format_defs.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/global_index/bitmap_global_index_result.h"
+#include "paimon/global_index/bitmap_scored_global_index_result.h"
 #include "paimon/global_index/indexed_split.h"
+#include "paimon/metrics.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
 #include "paimon/result.h"
@@ -37,6 +40,7 @@
 #include "paimon/testing/utils/io_exception_helper.h"
 #include "paimon/testing/utils/test_helper.h"
 #include "paimon/testing/utils/testharness.h"
+#include "paimon/utils/roaring_bitmap64.h"
 namespace paimon::test {
 using DataEvolutionTableParam = std::tuple<std::string, bool>;
 
@@ -87,10 +91,11 @@ class DataEvolutionTableTest : public ::testing::Test,
     Result<std::vector<std::shared_ptr<CommitMessage>>> WriteArray(
         const std::string& table_path, const std::map<std::string, std::string>& partition,
         const std::vector<std::string>& write_cols,
-        const std::shared_ptr<arrow::Array>& write_array) const {
+        const std::shared_ptr<arrow::Array>& write_array,
+        const std::map<std::string, std::string>& write_options = {}) const {
         // write
         WriteContextBuilder write_builder(table_path, "commit_user_1");
-        write_builder.WithWriteSchema(write_cols);
+        write_builder.WithWriteSchema(write_cols).SetOptions(write_options);
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<WriteContext> write_context, write_builder.Finish());
         PAIMON_ASSIGN_OR_RAISE(auto file_store_write,
                                FileStoreWrite::Create(std::move(write_context)));
@@ -152,10 +157,11 @@ class DataEvolutionTableTest : public ::testing::Test,
                        const std::shared_ptr<arrow::StructArray>& expected_array,
                        const std::shared_ptr<Predicate>& predicate = nullptr,
                        const std::vector<Range>& row_ranges = {},
-                       bool check_scan_plan_when_empty_result = true) const {
+                       bool check_scan_plan_when_empty_result = true,
+                       bool apply_predicate_to_scan = true) const {
         // scan
         ScanContextBuilder scan_context_builder(table_path);
-        scan_context_builder.SetPredicate(predicate);
+        scan_context_builder.SetPredicate(apply_predicate_to_scan ? predicate : nullptr);
         if (!row_ranges.empty()) {
             auto global_index_result = BitmapGlobalIndexResult::FromRanges(row_ranges);
             scan_context_builder.SetGlobalIndexResult(global_index_result);
@@ -1279,8 +1285,7 @@ TEST_P(DataEvolutionTableTest, TestPartitionWithPredicate) {
     SetFirstRowId(3, commit_msgs3);
     ASSERT_OK(Commit(table_path, commit_msgs3));
     {
-        // only set data field predicate, predicate only takes effective in file skip
-        // read will not push down
+        // Parquet also prunes the one-row groups within the selected partition.
         auto equal = PredicateBuilder::Equal(/*field_index=*/0, /*field_name=*/"f0", FieldType::INT,
                                              Literal(11));
         auto expected_array = std::dynamic_pointer_cast<arrow::StructArray>(
@@ -1290,6 +1295,10 @@ TEST_P(DataEvolutionTableTest, TestPartitionWithPredicate) {
         [13, "2024", "c"]
     ])")
                 .ValueOrDie());
+        if (file_format == "parquet") {
+            expected_array =
+                std::dynamic_pointer_cast<arrow::StructArray>(expected_array->Slice(0, 1));
+        }
         ASSERT_OK(ScanAndRead(table_path, schema->field_names(), expected_array, equal));
     }
     {
@@ -1375,9 +1384,9 @@ TEST_P(DataEvolutionTableTest, TestPartitionWithPredicate) {
         [12, "2024", "b"]
     ])")
                 .ValueOrDie());
-        ASSERT_OK(ScanAndRead(table_path, schema->field_names(), expected_array,
-                              /*predicate=*/equal,
-                              /*row_ranges=*/row_ranges));
+        ASSERT_OK(ScanAndRead(table_path, schema->field_names(),
+                              file_format == "parquet" ? nullptr : expected_array, equal,
+                              row_ranges, /*check_scan_plan_when_empty_result=*/false));
     }
     {
         std::vector<Range> row_ranges = {Range(1l, 1l)};
@@ -1738,6 +1747,212 @@ TEST_P(DataEvolutionTableTest, TestScanAndReadWithIndex) {
         ASSERT_OK(ScanAndRead(table_path, arrow::schema(arrow_data_type->fields())->field_names(),
                               expected_array, predicate,
                               /*row_ranges=*/row_ranges));
+    }
+}
+
+TEST_P(DataEvolutionTableTest, TestMergedParquetRowGroupPredicatePushDown) {
+    if (FileFormat() != "parquet") {
+        return;
+    }
+    std::map<std::string, std::string> options = {
+        {Options::FILE_FORMAT, FileFormat()},
+        {Options::FILE_SYSTEM, "local"},
+        {Options::MANIFEST_FORMAT, "orc"},
+        {Options::BUCKET, "-1"},
+        {Options::ROW_TRACKING_ENABLED, "true"},
+        {Options::DATA_EVOLUTION_ENABLED, "true"},
+        {Options::FILE_INDEX_READ_ENABLED, "false"},
+        {"parquet.read.enable-page-index-filter", "false"},
+        {"parquet.write.max-row-group-length", "2"}};
+    auto fields = fields_;
+    fields.push_back(arrow::field("f3", arrow::float64()));
+    CreateTable(fields, /*partition_keys=*/{"f1"}, options);
+    std::string table_path = PathUtil::JoinPath(dir_->Str(), "foo.db/bar");
+    const std::map<std::string, std::string> partition = {{"f1", "p"}};
+    auto base = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_(fields), R"([
+        [1, "p", "old", 1.0],
+        [2, "p", "old", NaN],
+        [3, "p", "old", 3.0],
+        [4, "p", "old", 4.0]
+    ])")
+                    .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto base_messages,
+                         WriteArray(table_path, partition, {"f0", "f1", "f2", "f3"}, base));
+    SetFirstRowId(10, base_messages);
+    ASSERT_OK(Commit(table_path, base_messages));
+
+    // The update covers the same rows but uses row groups of 3 + 1 instead of 2 + 2.
+    auto update = arrow::ipc::internal::json::ArrayFromJSON(arrow::struct_({fields_[2]}), R"([
+        ["new-1"],
+        ["new-2"],
+        ["new-3"],
+        ["a\\b"]
+    ])")
+                      .ValueOrDie();
+    ASSERT_OK_AND_ASSIGN(auto update_messages,
+                         WriteArray(table_path, partition, {"f2"}, update,
+                                    {{"parquet.write.max-row-group-length", "3"}}));
+    SetFirstRowId(10, update_messages);
+    ASSERT_OK(Commit(table_path, update_messages));
+
+    ScanContextBuilder scan_builder(table_path);
+    ASSERT_OK_AND_ASSIGN(auto scan_context, FinishScanContext(scan_builder));
+    ASSERT_OK_AND_ASSIGN(auto table_scan, TableScan::Create(std::move(scan_context)));
+    ASSERT_OK_AND_ASSIGN(auto plan, table_scan->CreatePlan());
+    const auto& splits = plan->Splits();
+
+    const std::vector<std::string> read_fields = {"f0", "f2"};
+    auto read_type = arrow::struct_({fields_[0], fields_[2]});
+    const auto result_type =
+        arrow::struct_({SpecialFields::ValueKind().ArrowField(), fields[0], fields[2]});
+    auto base_predicate = PredicateBuilder::GreaterThan(/*field_index=*/0, /*field_name=*/"f0",
+                                                        FieldType::INT, Literal(2));
+    auto update_predicate = PredicateBuilder::Equal(
+        /*field_index=*/1, /*field_name=*/"f2", FieldType::STRING,
+        Literal(FieldType::STRING, "new-3", 5));
+
+    // An escaped LIKE stays for row-level filtering while the base statistics narrow the scan.
+    {
+        ASSERT_OK_AND_ASSIGN(
+            auto like,
+            PredicateBuilder::Like(/*field_index=*/1, /*field_name=*/"f2", FieldType::STRING,
+                                   Literal(FieldType::STRING, R"(a\\b%)", 5)));
+        ASSERT_OK_AND_ASSIGN(auto predicate, PredicateBuilder::And({base_predicate, like}));
+        auto expected = std::dynamic_pointer_cast<arrow::StructArray>(
+            arrow::ipc::internal::json::ArrayFromJSON(read_type, R"([
+        [3, "new-3"],
+        [4, "a\\b"]
+    ])")
+                .ValueOrDie());
+        ASSERT_OK(ScanAndRead(table_path, read_fields, expected, predicate, /*row_ranges=*/{},
+                              /*check_scan_plan_when_empty_result=*/true,
+                              /*apply_predicate_to_scan=*/false));
+    }
+    for (bool enable_prefetch : {false, true}) {
+        // The base keeps rows 3 and 4, and the newest f2 file keeps rows 1 through 3.
+        ASSERT_OK_AND_ASSIGN(auto predicate,
+                             PredicateBuilder::And({base_predicate, update_predicate}));
+        ReadContextBuilder read_builder(table_path);
+        read_builder.SetReadFieldNames(read_fields)
+            .SetPredicate(predicate)
+            .EnablePredicateFilter(false)
+            .EnablePrefetch(enable_prefetch)
+            .SetPrefetchBatchCount(3);
+        ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(splits));
+        ScopeGuard close_reader([&reader]() { reader->Close(); });
+        ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(reader.get()));
+
+        auto expected =
+            arrow::ipc::internal::json::ArrayFromJSON(result_type, R"([[0, 3, "new-3"]])")
+                .ValueOrDie();
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected)));
+
+        if (!enable_prefetch) {
+            const auto metrics = reader->GetReaderMetrics();
+            ASSERT_OK_AND_ASSIGN(
+                uint64_t total,
+                metrics->GetCounter(parquet::ParquetMetrics::READ_ROW_GROUPS_TOTAL));
+            ASSERT_OK_AND_ASSIGN(
+                uint64_t selected,
+                metrics->GetCounter(parquet::ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+            ASSERT_EQ(4u, total);
+            ASSERT_EQ(2u, selected);
+        }
+    }
+    {
+        // The base conjunct prunes row groups while the cross-file OR stays for row filtering.
+        auto first = PredicateBuilder::Equal(/*field_index=*/0, /*field_name=*/"f0", FieldType::INT,
+                                             Literal(1));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> residual,
+                             PredicateBuilder::Or({first, update_predicate}));
+        ASSERT_OK_AND_ASSIGN(std::shared_ptr<Predicate> predicate,
+                             PredicateBuilder::And({base_predicate, residual}));
+        for (bool enable_predicate_filter : {false, true}) {
+            ReadContextBuilder read_builder(table_path);
+            read_builder.SetReadFieldNames(read_fields)
+                .SetPredicate(predicate)
+                .EnablePredicateFilter(enable_predicate_filter);
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<ReadContext> read_context, read_builder.Finish());
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<TableRead> table_read,
+                                 TableRead::Create(std::move(read_context)));
+            ASSERT_OK_AND_ASSIGN(std::unique_ptr<BatchReader> reader,
+                                 table_read->CreateReader(splits));
+            ScopeGuard close_reader([&reader]() { reader->Close(); });
+            ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::ChunkedArray> result,
+                                 ReadResultCollector::CollectResult(reader.get()));
+
+            const char* expected_rows = enable_predicate_filter
+                                            ? R"([[0, 3, "new-3"]])"
+                                            : R"([[0, 3, "new-3"], [0, 4, "a\\b"]])";
+            auto expected =
+                arrow::ipc::internal::json::ArrayFromJSON(result_type, expected_rows).ValueOrDie();
+            ASSERT_TRUE(result);
+            ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected)));
+            ASSERT_OK_AND_ASSIGN(uint64_t selected,
+                                 reader->GetReaderMetrics()->GetCounter(
+                                     parquet::ParquetMetrics::READ_ROW_GROUPS_AFTER_FILTER));
+            ASSERT_EQ(3u, selected);
+        }
+    }
+    {
+        // Parquet min/max can omit NaN, which Paimon orders above finite values.
+        auto predicate = PredicateBuilder::GreaterThan(/*field_index=*/0, /*field_name=*/"f3",
+                                                       FieldType::DOUBLE, Literal(10.0));
+        ReadContextBuilder read_builder(table_path);
+        read_builder.SetReadFieldNames({"f3", "f2", SpecialFields::RowId().Name()})
+            .SetPredicate(predicate)
+            .EnablePredicateFilter(true);
+        ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(splits));
+        ScopeGuard close_reader([&reader]() { reader->Close(); });
+        ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(reader.get()));
+
+        auto expected_type = arrow::struct_({SpecialFields::ValueKind().ArrowField(), fields[3],
+                                             fields[2], SpecialFields::RowId().ArrowField()});
+        auto expected =
+            arrow::ipc::internal::json::ArrayFromJSON(expected_type, R"([[0, NaN, "new-2", 11]])")
+                .ValueOrDie();
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected),
+                                   arrow::EqualOptions::Defaults().nans_equal(true)));
+    }
+    {
+        // Score order follows the original indexed row ranges.
+        RoaringBitmap64 scored_rows;
+        scored_rows.AddRange(10, 14);
+        ScanContextBuilder scored_scan_builder(table_path);
+        scored_scan_builder.SetGlobalIndexResult(std::make_shared<BitmapScoredGlobalIndexResult>(
+            std::move(scored_rows), std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f}));
+        ASSERT_OK_AND_ASSIGN(auto scored_scan_context, FinishScanContext(scored_scan_builder));
+        ASSERT_OK_AND_ASSIGN(auto scored_table_scan,
+                             TableScan::Create(std::move(scored_scan_context)));
+        ASSERT_OK_AND_ASSIGN(auto scored_plan, scored_table_scan->CreatePlan());
+
+        ReadContextBuilder read_builder(table_path);
+        read_builder.SetReadFieldNames({"f0", "f2", SpecialFields::IndexScore().Name()})
+            .SetPredicate(base_predicate)
+            .EnablePredicateFilter(false);
+        ASSERT_OK_AND_ASSIGN(auto read_context, read_builder.Finish());
+        ASSERT_OK_AND_ASSIGN(auto table_read, TableRead::Create(std::move(read_context)));
+        ASSERT_OK_AND_ASSIGN(auto reader, table_read->CreateReader(scored_plan->Splits()));
+        ScopeGuard close_reader([&reader]() { reader->Close(); });
+        ASSERT_OK_AND_ASSIGN(auto result, ReadResultCollector::CollectResult(reader.get()));
+
+        auto expected_type = arrow::struct_({SpecialFields::ValueKind().ArrowField(), fields[0],
+                                             fields[2], SpecialFields::IndexScore().ArrowField()});
+        auto expected = arrow::ipc::internal::json::ArrayFromJSON(expected_type, R"([
+        [0, 1, "new-1", 1.0],
+        [0, 2, "new-2", 2.0],
+        [0, 3, "new-3", 3.0],
+        [0, 4, "a\\b", 4.0]
+    ])")
+                            .ValueOrDie();
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->Equals(arrow::ChunkedArray(expected)));
     }
 }
 

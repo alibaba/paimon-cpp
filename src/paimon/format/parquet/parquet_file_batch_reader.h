@@ -46,6 +46,7 @@
 #include "paimon/reader/prefetch_file_batch_reader.h"
 #include "paimon/result.h"
 #include "paimon/status.h"
+#include "paimon/utils/range.h"
 #include "parquet/arrow/reader.h"
 #include "parquet/properties.h"
 
@@ -67,7 +68,7 @@ class RoaringBitmap32;
 
 namespace paimon::parquet {
 
-class ParquetFileBatchReader : public PrefetchFileBatchReader {
+class ParquetFileBatchReader : public PrefetchFileBatchReader, public RowGroupFilter {
  public:
     static Result<std::unique_ptr<ParquetFileBatchReader>> Create(
         std::shared_ptr<arrow::io::RandomAccessFile>&& input_stream,
@@ -86,6 +87,9 @@ class ParquetFileBatchReader : public PrefetchFileBatchReader {
 
     Status SetReadSchema(::ArrowSchema* read_schema, const std::shared_ptr<Predicate>& predicate,
                          const std::optional<RoaringBitmap32>& selection_bitmap) override;
+
+    Result<std::optional<std::vector<Range>>> GetRowGroupCandidateRanges(
+        int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const override;
 
     Status SeekToRow(uint64_t row_number) override {
         assert(reader_);

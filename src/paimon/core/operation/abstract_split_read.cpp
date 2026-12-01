@@ -77,7 +77,9 @@ Result<std::vector<std::unique_ptr<FileBatchReader>>> AbstractSplitRead::CreateR
     const std::shared_ptr<arrow::Schema>& read_schema, const std::shared_ptr<Predicate>& predicate,
     DeletionVector::Factory dv_factory, const std::optional<std::vector<Range>>& row_ranges,
     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
-    const std::map<std::string, std::string>& extra_format_options) const {
+    const std::map<std::string, std::string>& extra_format_options,
+    std::unique_ptr<FileBatchReader> opened_reader) const {
+    assert(!opened_reader || data_files.size() == 1);
     if (data_files.empty()) {
         return std::vector<std::unique_ptr<FileBatchReader>>();
     }
@@ -89,14 +91,11 @@ Result<std::vector<std::unique_ptr<FileBatchReader>>> AbstractSplitRead::CreateR
     raw_file_readers.reserve(data_files.size());
     for (const auto& file : data_files) {
         auto data_file_path = data_file_path_factory->ToPath(file);
-        PAIMON_ASSIGN_OR_RAISE(std::string data_file_identifier, file->FileFormat());
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
-                               PrepareReaderBuilder(data_file_identifier, extra_format_options));
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<FileBatchReader> file_reader,
-            CreateFieldMappingReader(data_file_path, file, partition, reader_builder.get(),
+            CreateFieldMappingReader(data_file_path, file, partition, std::move(opened_reader),
                                      field_mapping_builder.get(), dv_factory, row_ranges,
-                                     data_file_path_factory));
+                                     data_file_path_factory, extra_format_options));
         if (file_reader) {
             raw_file_readers.push_back(std::move(file_reader));
         }
@@ -121,8 +120,8 @@ Result<std::unique_ptr<BatchReader>> AbstractSplitRead::ApplyPredicateFilterIfNe
     return PredicateBatchReader::Create(std::move(reader), predicate, pool_);
 }
 
-Result<std::unique_ptr<ReaderBuilder>> AbstractSplitRead::PrepareReaderBuilder(
-    const std::string& format_identifier,
+Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFileBatchReader(
+    const std::string& file_format_identifier, const std::string& data_file_path,
     const std::map<std::string, std::string>& extra_format_options) const {
     std::map<std::string, std::string> format_options = options_.ToMap();
     // The blob placeholder channels are internal: strip user-supplied blob.internal.* table
@@ -132,23 +131,18 @@ Result<std::unique_ptr<ReaderBuilder>> AbstractSplitRead::PrepareReaderBuilder(
         format_options[key] = value;
     }
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FileFormat> file_format,
-                           FileFormatFactory::Get(format_identifier, format_options));
+                           FileFormatFactory::Get(file_format_identifier, format_options));
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<ReaderBuilder> reader_builder,
                            file_format->CreateReaderBuilder(options_.GetReadBatchSize()));
     reader_builder->WithMemoryPool(pool_);
     reader_builder->WithCache(options_.GetCache());
-    return reader_builder;
-}
 
-Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFileBatchReader(
-    const std::string& file_format_identifier, const std::string& data_file_path,
-    const ReaderBuilder* reader_builder) const {
     if (context_->EnablePrefetch() && file_format_identifier != "blob" &&
         file_format_identifier != "avro") {
         PAIMON_ASSIGN_OR_RAISE(
             std::unique_ptr<PrefetchFileBatchReaderImpl> prefetch_reader,
             PrefetchFileBatchReaderImpl::Create(
-                data_file_path, reader_builder, options_.GetFileSystem(),
+                data_file_path, reader_builder.get(), options_.GetFileSystem(),
                 context_->GetPrefetchMaxParallelNum(), options_.GetReadBatchSize(),
                 context_->GetPrefetchBatchCount(), options_.EnableAdaptivePrefetchStrategy(),
                 executor_,
@@ -164,10 +158,11 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFileBatchReade
 
 Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingReader(
     const std::string& data_file_path, const std::shared_ptr<DataFileMeta>& file_meta,
-    const BinaryRow& partition, const ReaderBuilder* reader_builder,
+    const BinaryRow& partition, std::unique_ptr<FileBatchReader> file_reader,
     const FieldMappingBuilder* field_mapping_builder, DeletionVector::Factory dv_factory,
     const std::optional<std::vector<Range>>& row_ranges,
-    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const {
+    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+    const std::map<std::string, std::string>& extra_format_options) const {
     std::shared_ptr<TableSchema> data_schema;
     if (file_meta->schema_id == context_->GetTableSchema()->Id()) {
         data_schema = context_->GetTableSchema();
@@ -202,9 +197,11 @@ Result<std::unique_ptr<FileBatchReader>> AbstractSplitRead::CreateFieldMappingRe
         field_mapping->non_partition_info.non_partition_data_schema);
 
     PAIMON_ASSIGN_OR_RAISE(std::string file_format_identifier, file_meta->FileFormat());
-    PAIMON_ASSIGN_OR_RAISE(
-        std::unique_ptr<FileBatchReader> file_reader,
-        CreateFileBatchReader(file_format_identifier, data_file_path, reader_builder));
+    if (!file_reader) {
+        PAIMON_ASSIGN_OR_RAISE(
+            file_reader,
+            CreateFileBatchReader(file_format_identifier, data_file_path, extra_format_options));
+    }
     std::set<int32_t> skip_map_selected_keys_filter_field_ids;
     if (file_format_identifier != "blob") {
         std::pair<std::unique_ptr<FileBatchReader>, std::set<int32_t>> shared_shredding_result;

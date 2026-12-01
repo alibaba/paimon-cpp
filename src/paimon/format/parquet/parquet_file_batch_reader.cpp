@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <map>
 #include <unordered_map>
 
 #include "arrow/acero/options.h"
@@ -33,6 +34,7 @@
 #include "arrow/io/interfaces.h"
 #include "arrow/record_batch.h"
 #include "arrow/type.h"
+#include "arrow/type_traits.h"
 #include "arrow/util/range.h"
 #include "arrow/util/thread_pool.h"
 #include "fmt/format.h"
@@ -48,6 +50,12 @@
 #include "paimon/format/parquet/parquet_schema_util.h"
 #include "paimon/format/parquet/parquet_timestamp_converter.h"
 #include "paimon/format/parquet/predicate_converter.h"
+#include "paimon/predicate/compound_predicate.h"
+#include "paimon/predicate/function.h"
+#include "paimon/predicate/leaf_predicate.h"
+#include "paimon/predicate/literal.h"
+#include "paimon/predicate/predicate_builder.h"
+#include "paimon/predicate/predicate_utils.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/utils/roaring_bitmap32.h"
 #include "parquet/arrow/reader.h"
@@ -61,6 +69,32 @@ class Predicate;
 }  // namespace paimon
 
 namespace paimon::parquet {
+namespace {
+
+bool NeedsMergedRowGroupFallback(const std::shared_ptr<Predicate>& predicate) {
+    const auto type = predicate->GetFunction().GetType();
+    if (type == Function::Type::IS_NULL) {
+        // Arrow 17 treats an absent Parquet null count as zero when simplifying statistics.
+        return true;
+    }
+    if (type == Function::Type::LIKE) {
+        // Arrow's LIKE shortcuts can interpret a pattern's escapes literally.
+        const auto* leaf = dynamic_cast<const LeafPredicate*>(predicate.get());
+        if (!leaf || leaf->Literals().size() != 1) {
+            return true;
+        }
+        const auto& pattern = leaf->Literals().front();
+        return pattern.IsNull() || pattern.GetType() != FieldType::STRING ||
+               pattern.GetValue<std::string>().find('\\') != std::string::npos;
+    }
+    if (const auto* compound = dynamic_cast<const CompoundPredicate*>(predicate.get())) {
+        const auto& children = compound->Children();
+        return std::any_of(children.begin(), children.end(), NeedsMergedRowGroupFallback);
+    }
+    return false;
+}
+
+}  // namespace
 
 ParquetFileBatchReader::ParquetFileBatchReader(
     std::shared_ptr<arrow::io::RandomAccessFile>&& input_stream,
@@ -231,6 +265,57 @@ Status ParquetFileBatchReader::SetReadSchema(
     return Status::OK();
 }
 
+Result<std::optional<std::vector<Range>>> ParquetFileBatchReader::GetRowGroupCandidateRanges(
+    int64_t expected_row_count, const std::shared_ptr<Predicate>& predicate) const {
+    try {
+        if (!predicate || expected_row_count <= 0 ||
+            static_cast<uint64_t>(expected_row_count) != reader_->GetNumberOfRows()) {
+            return std::optional<std::vector<Range>>();
+        }
+
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> file_schema, reader_->GetSchema());
+        std::map<std::string, int32_t> physical_fields;
+        for (int32_t i = 0; i < file_schema->num_fields(); ++i) {
+            const auto& field = file_schema->field(i);
+            // Parquet min/max can omit NaN, which can satisfy Paimon's floating-point predicates.
+            if (!arrow::is_floating(field->type()->id())) {
+                physical_fields.emplace(field->name(), i);
+            }
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> physical_predicate,
+                               PredicateUtils::CreatePickedFieldFilter(predicate, physical_fields));
+        auto conjuncts = PredicateUtils::SplitAnd(physical_predicate);
+        conjuncts.erase(
+            std::remove_if(conjuncts.begin(), conjuncts.end(), NeedsMergedRowGroupFallback),
+            conjuncts.end());
+        if (conjuncts.empty()) {
+            return std::optional<std::vector<Range>>();
+        }
+        PAIMON_ASSIGN_OR_RAISE(physical_predicate, PredicateBuilder::And(conjuncts));
+
+        const auto& row_group_ranges = reader_->GetAllRowGroupRanges();
+        const auto all_row_groups = TargetRowGroup::MakeForAllRowGroups(row_group_ranges);
+        PAIMON_ASSIGN_OR_RAISE(
+            TargetRowGroups selected_row_groups,
+            FilterRowGroupsByPredicate(physical_predicate, file_schema, all_row_groups));
+        if (selected_row_groups.size() == all_row_groups.size()) {
+            return std::optional<std::vector<Range>>();
+        }
+
+        std::vector<Range> ranges;
+        ranges.reserve(selected_row_groups.size());
+        for (const auto& row_group : selected_row_groups) {
+            const auto& [start, end] = row_group_ranges[row_group.GetRowGroupIndex()];
+            if (start < end) {
+                ranges.emplace_back(static_cast<int64_t>(start), static_cast<int64_t>(end) - 1);
+            }
+        }
+        return std::optional<std::vector<Range>>(
+            Range::SortAndMergeOverlap(ranges, /*adjacent=*/true));
+    }
+    PAIMON_PARQUET_CATCH_AND_RETURN_STATUS("ParquetFileBatchReader::GetRowGroupCandidateRanges")
+}
+
 Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
     const std::shared_ptr<Predicate>& predicate, const std::shared_ptr<arrow::Schema> file_schema,
     const TargetRowGroups& src_row_groups) const {
@@ -262,20 +347,26 @@ Result<TargetRowGroups> ParquetFileBatchReader::FilterRowGroupsByPredicate(
         file_fragment->EnsureCompleteMetadata(reader_->GetFileReader()));
     PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(arrow::dataset::FragmentVector target_fragments,
                                       file_fragment->SplitByRowGroup(bind_expr));
-    TargetRowGroups target_row_groups;
-    target_row_groups.reserve(src_row_groups.size());
+
+    std::vector<bool> selected(reader_->GetNumberOfRowGroups(), false);
     for (const auto& fragment : target_fragments) {
-        auto parquet_fragment = dynamic_cast<arrow::dataset::ParquetFileFragment*>(fragment.get());
+        const auto* parquet_fragment =
+            dynamic_cast<const arrow::dataset::ParquetFileFragment*>(fragment.get());
         if (!parquet_fragment) {
             return Status::Invalid("cannot cast to ParquetFileFragment in ParquetFileBatchReader");
         }
         for (auto rg_index : parquet_fragment->row_groups()) {
-            for (const auto& row_group : src_row_groups) {
-                if (row_group.GetRowGroupIndex() == rg_index) {
-                    target_row_groups.emplace_back(row_group);
-                    break;
-                }
+            if (static_cast<size_t>(rg_index) >= selected.size()) {
+                return Status::Invalid("selected row group is outside the Parquet file");
             }
+            selected[rg_index] = true;
+        }
+    }
+    TargetRowGroups target_row_groups;
+    target_row_groups.reserve(src_row_groups.size());
+    for (const auto& row_group : src_row_groups) {
+        if (selected[row_group.GetRowGroupIndex()]) {
+            target_row_groups.emplace_back(row_group);
         }
     }
     return target_row_groups;

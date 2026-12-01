@@ -64,9 +64,9 @@ struct DeletionFile;
 /// ->(DelegatingPrefetchReader)->(PrefetchFileBatchReader)->FormatReader
 ///
 ///
-/// A union `SplitRead` to read multiple inner files to merge columns, note that this class
-/// does not support filtering push down and deletion vectors, as they can interfere with the
-/// process of merging columns.
+/// A union `SplitRead` that merges columns from multiple inner files.
+/// Aligned Parquet files use a shared row-ID selection from row-group statistics,
+/// preserving positional alignment during the merge.
 class DataEvolutionSplitRead : public AbstractSplitRead {
  public:
     DataEvolutionSplitRead(const std::shared_ptr<FileStorePathFactory>& path_factory,
@@ -150,10 +150,20 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         std::vector<std::shared_ptr<DataFileMeta>> files_;
     };
 
+    using OpenedFileReaders =
+        std::unordered_map<const DataFileMeta*, Result<std::unique_ptr<FileBatchReader>>>;
+
  private:
     Result<std::unique_ptr<BatchReader>> InnerCreateReader(
         const std::shared_ptr<DataSplit>& data_split,
-        const std::optional<std::vector<Range>>& row_ranges) const;
+        const std::optional<std::vector<Range>>& row_ranges, bool preserve_index_score_order) const;
+
+    /// Returns inclusive candidate row-ID ranges from the newest copy of each field.
+    /// nullopt keeps the original selection. An empty vector skips the group.
+    Result<std::optional<std::vector<Range>>> SelectMergedGroupRows(
+        const std::vector<std::shared_ptr<DataFileMeta>>& files,
+        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+        OpenedFileReaders* opened_readers) const;
 
     static Result<std::vector<std::shared_ptr<DataEvolutionSplitRead::FieldBunch>>>
     SplitFieldBunches(const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files,
@@ -183,7 +193,8 @@ class DataEvolutionSplitRead : public AbstractSplitRead {
         const BinaryRow& partition,
         const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files,
         const std::optional<std::vector<Range>>& row_ranges,
-        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const;
+        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+        OpenedFileReaders opened_readers) const;
 
     /// Builds the row-level fallback reader for a blob bunch spanning multiple max sequence
     /// number layers: groups the files by max sequence number, pads uncovered row id ranges of

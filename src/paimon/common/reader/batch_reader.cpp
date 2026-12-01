@@ -18,8 +18,12 @@
 
 #include "arrow/c/abi.h"
 #include "paimon/common/reader/reader_utils.h"
+#include "paimon/reader/file_batch_reader.h"
 
 namespace paimon {
+
+RowGroupFilter::~RowGroupFilter() = default;
+
 BatchReader::ReadBatch BatchReader::MakeEofBatch() {
     return std::make_pair(std::unique_ptr<ArrowArray>(), std::unique_ptr<ArrowSchema>());
 }
