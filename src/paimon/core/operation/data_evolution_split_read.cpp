@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -45,9 +46,16 @@
 #include "paimon/common/utils/object_utils.h"
 #include "paimon/common/utils/path_util.h"
 #include "paimon/common/utils/range_helper.h"
+#include "paimon/common/utils/string_utils.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/global_index/indexed_split_impl.h"
+#include "paimon/core/io/data_file_path_factory.h"
 #include "paimon/core/utils/blob_view_lookup.h"
+#include "paimon/core/utils/field_mapping.h"
+#include "paimon/predicate/predicate_utils.h"
+#include "paimon/reader/file_batch_reader.h"
+#include "paimon/utils/row_range_index.h"
+
 namespace paimon {
 int64_t DataEvolutionSplitRead::BlobBunch::RowCount() const {
     if (files_.empty()) {
@@ -137,9 +145,13 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateReader(
     if (auto indexed_split = std::dynamic_pointer_cast<IndexedSplitImpl>(split)) {
         PAIMON_RETURN_NOT_OK(indexed_split->Validate());
         const auto& data_split = indexed_split->GetDataSplit();
-        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> batch_reader,
-                               InnerCreateReader(data_split, indexed_split->RowRanges()));
-        if (HasIndexScoreField(raw_read_schema_)) {
+        const bool read_index_score = HasIndexScoreField(raw_read_schema_);
+        const bool preserve_index_score_order =
+            read_index_score && !indexed_split->Scores().empty();
+        PAIMON_ASSIGN_OR_RAISE(
+            std::unique_ptr<BatchReader> batch_reader,
+            InnerCreateReader(data_split, indexed_split->RowRanges(), preserve_index_score_order));
+        if (read_index_score) {
             batch_reader = std::make_unique<CompleteIndexScoreBatchReader>(
                 std::move(batch_reader), indexed_split->Scores(), pool_);
         }
@@ -150,7 +162,8 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::CreateReader(
                 "Invalid read schema, read _INDEX_SCORE while split cannot cast to IndexedSplit");
         }
         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> inner_reader,
-                               InnerCreateReader(data_split, /*row_ranges=*/std::nullopt));
+                               InnerCreateReader(data_split, /*row_ranges=*/std::nullopt,
+                                                 /*preserve_index_score_order=*/false));
         return WrapWithBlobViewResolverIfNeeded(data_split, std::move(inner_reader));
     }
     return Status::Invalid("Invalid Split, cannot cast to IndexedSplit or DataSplit");
@@ -286,7 +299,7 @@ Result<std::unordered_set<BlobViewStruct>> DataEvolutionSplitRead::ExtractBlobVi
 
 Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
     const std::shared_ptr<DataSplit>& data_split,
-    const std::optional<std::vector<Range>>& row_ranges) const {
+    const std::optional<std::vector<Range>>& row_ranges, bool preserve_index_score_order) const {
     auto split_impl = dynamic_cast<DataSplitImpl*>(data_split.get());
     if (split_impl == nullptr) {
         return Status::Invalid("unexpected error, split cast to impl failed");
@@ -300,6 +313,7 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
                            MergeRangesAndSort(std::move(metas)));
 
     std::vector<std::unique_ptr<BatchReader>> sub_readers;
+    std::optional<RowRangeIndex> row_range_index;
     for (const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files : split_by_row_id) {
         if (need_merge_files.size() == 1) {
             // No need to merge fields, just create a single file reader
@@ -312,9 +326,33 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
             assert(raw_file_readers.size() == 1);
             sub_readers.push_back(std::move(raw_file_readers[0]));
         } else {
-            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<DataEvolutionFileReader> evolution_reader,
-                                   CreateUnionReader(split_impl->Partition(), need_merge_files,
-                                                     row_ranges, data_file_path_factory));
+            OpenedFileReaders opened_readers;
+            std::optional<std::vector<Range>> group_row_ranges;
+            // The score reader consumes scores in the order of the indexed row selection.
+            if (!preserve_index_score_order) {
+                PAIMON_ASSIGN_OR_RAISE(
+                    group_row_ranges,
+                    SelectMergedGroupRows(need_merge_files, data_file_path_factory,
+                                          &opened_readers));
+            }
+            if (group_row_ranges && !group_row_ranges->empty() && row_ranges) {
+                if (!row_range_index) {
+                    PAIMON_ASSIGN_OR_RAISE(
+                        row_range_index,
+                        RowRangeIndex::Create(*row_ranges, /*merge_adjacent=*/false));
+                }
+                auto matching_ranges = row_range_index->IntersectedRanges(
+                    group_row_ranges->front().from, group_row_ranges->back().to);
+                *group_row_ranges = Range::And(*group_row_ranges, matching_ranges);
+            }
+            if (group_row_ranges && group_row_ranges->empty()) {
+                continue;
+            }
+            PAIMON_ASSIGN_OR_RAISE(
+                std::unique_ptr<DataEvolutionFileReader> evolution_reader,
+                CreateUnionReader(split_impl->Partition(), need_merge_files,
+                                  group_row_ranges ? group_row_ranges : row_ranges,
+                                  data_file_path_factory, std::move(opened_readers)));
             sub_readers.push_back(std::move(evolution_reader));
         }
     }
@@ -323,6 +361,101 @@ Result<std::unique_ptr<BatchReader>> DataEvolutionSplitRead::InnerCreateReader(
         std::unique_ptr<BatchReader> batch_reader,
         ApplyPredicateFilterIfNeeded(std::move(concat_batch_reader), context_->GetPredicate()));
     return std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), pool_);
+}
+
+Result<std::optional<std::vector<Range>>> DataEvolutionSplitRead::SelectMergedGroupRows(
+    const std::vector<std::shared_ptr<DataFileMeta>>& files,
+    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+    OpenedFileReaders* opened_readers) const {
+    const auto& predicate = context_->GetPredicate();
+    if (!predicate) {
+        return std::optional<std::vector<Range>>();
+    }
+    // MergeRangesAndSort verifies identical row-ID ranges for the data files. Each reader
+    // receives the common selection as a bitmap of 32-bit offsets.
+    if (!std::all_of(files.begin(), files.end(), [](const auto& file) {
+            return StringUtils::EndsWith(file->file_name, ".parquet") &&
+                   file->row_count <= std::numeric_limits<int32_t>::max();
+        })) {
+        return std::optional<std::vector<Range>>();
+    }
+
+    std::map<std::string, int32_t> picked_fields;
+    for (int32_t i = 0; i < raw_read_schema_->num_fields(); ++i) {
+        const auto& name = raw_read_schema_->field(i)->name();
+        if (!SpecialFields::IsSystemField(name)) {
+            picked_fields.emplace(name, i);
+        }
+    }
+    PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<Predicate> push_down_predicate,
+                           PredicateUtils::CreatePickedFieldFilter(predicate, picked_fields));
+    if (!push_down_predicate) {
+        return std::optional<std::vector<Range>>();
+    }
+    PAIMON_ASSIGN_OR_RAISE(
+        std::unique_ptr<FieldMappingBuilder> field_mapping_builder,
+        FieldMappingBuilder::Create(raw_read_schema_, context_->GetPartitionKeys(),
+                                    push_down_predicate));
+
+    std::set<int32_t> claimed_field_ids;
+    std::optional<std::vector<Range>> selection;
+    for (const auto& file : files) {
+        std::shared_ptr<TableSchema> data_schema = context_->GetTableSchema();
+        if (file->schema_id != data_schema->Id()) {
+            PAIMON_ASSIGN_OR_RAISE(data_schema, schema_manager_->ReadSchema(file->schema_id));
+        }
+        PAIMON_ASSIGN_OR_RAISE(
+            std::vector<DataField> data_fields,
+            ProjectFieldsForRowTrackingAndDataEvolution(data_schema, file->write_cols));
+        std::vector<DataField> owned_fields;
+        for (const auto& field : data_fields) {
+            if (!SpecialFields::IsSystemField(field.Name()) &&
+                claimed_field_ids.insert(field.Id()).second) {
+                owned_fields.push_back(field);
+            }
+        }
+        if (owned_fields.empty()) {
+            continue;
+        }
+        PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<FieldMapping> field_mapping,
+                               field_mapping_builder->CreateFieldMapping(owned_fields));
+        const auto& data_predicate = field_mapping->non_partition_info.non_partition_filter;
+        if (!data_predicate) {
+            continue;
+        }
+
+        auto open_result = CreateFileBatchReader("parquet", data_file_path_factory->ToPath(file),
+                                                 /*extra_format_options=*/{});
+        const auto& opened =
+            opened_readers->emplace(file.get(), std::move(open_result)).first->second;
+        // Defer an open error until the merge needs data from that file.
+        if (!opened.ok()) {
+            continue;
+        }
+        const auto* filter = dynamic_cast<const RowGroupFilter*>(opened.value().get());
+        if (!filter) {
+            continue;
+        }
+        auto candidates = filter->GetRowGroupCandidateRanges(file->row_count, data_predicate);
+        if (!candidates.ok() || !candidates.value()) {
+            continue;
+        }
+        auto file_ranges = std::move(candidates).value();
+        PAIMON_ASSIGN_OR_RAISE(int64_t first_row_id, file->NonNullFirstRowId());
+        for (auto& range : *file_ranges) {
+            range.from += first_row_id;
+            range.to += first_row_id;
+        }
+        if (!selection) {
+            selection = std::move(file_ranges);
+        } else {
+            *selection = Range::And(*selection, *file_ranges);
+        }
+        if (selection->empty()) {
+            break;
+        }
+    }
+    return selection;
 }
 
 Result<std::unique_ptr<FileBatchReader>> DataEvolutionSplitRead::ApplyIndexAndDvReaderIfNeeded(
@@ -396,7 +529,8 @@ DataEvolutionSplitRead::SplitFieldBunches(
 Result<std::unique_ptr<DataEvolutionFileReader>> DataEvolutionSplitRead::CreateUnionReader(
     const BinaryRow& partition, const std::vector<std::shared_ptr<DataFileMeta>>& need_merge_files,
     const std::optional<std::vector<Range>>& row_ranges,
-    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const {
+    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+    OpenedFileReaders opened_readers) const {
     auto blob_field_to_field_id =
         [&](const std::shared_ptr<DataFileMeta>& file_meta) -> Result<int32_t> {
         if (!BlobUtils::IsBlobFile(file_meta->file_name)) {
@@ -493,12 +627,17 @@ Result<std::unique_ptr<DataEvolutionFileReader>> DataEvolutionSplitRead::CreateU
                     CreateBlobFallbackReader(partition, blob_bunch->Files(), file_read_schema,
                                              row_ranges, data_file_path_factory));
             } else {
+                std::unique_ptr<FileBatchReader> opened_reader;
+                if (auto opened = opened_readers.find(first_file.get());
+                    opened != opened_readers.end()) {
+                    PAIMON_ASSIGN_OR_RAISE(opened_reader, std::move(opened->second));
+                }
                 PAIMON_ASSIGN_OR_RAISE(
                     std::vector<std::unique_ptr<FileBatchReader>> file_readers,
                     CreateRawFileReaders(partition, bunch->Files(), file_read_schema,
                                          /*predicate=*/nullptr, /*dv_factory=*/{}, row_ranges,
                                          data_file_path_factory,
-                                         /*extra_format_options=*/{}));
+                                         /*extra_format_options=*/{}, std::move(opened_reader)));
                 if (file_readers.size() == 1) {
                     file_batch_readers[file_idx] = std::move(file_readers[0]);
                 } else {
